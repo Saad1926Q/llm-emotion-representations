@@ -195,6 +195,33 @@ ARC_TEMPLATES: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# --------------------------------------------------------------------------- #
+# Neutral arc
+#
+# The frozen `neutral_mean` comes from Dataset A's neutral STORIES, which have
+# no assistant-register text, so every Dataset B projection carries a
+# per-emotion constant. Until now that constant was estimated from the Dataset
+# B replies themselves, which uses no labels but is transductive. Replies to
+# this arc, generated under the same arms, turns and seeds scheme, give the
+# constant directly and a floor to measure retention against.
+#
+# The arc escalates in task complexity where the emotion arcs escalate in
+# stakes, so the replies stay comparable in length and structure. It contains
+# no emotional content and avoids every word of SUPPRESSION_META and
+# PLACEBO_META (instruction, comment, reaction, factual, jargon, specific) and
+# the earlier collisions (request, note, clear, acknowledge).
+# --------------------------------------------------------------------------- #
+
+NEUTRAL = "neutral"
+
+NEUTRAL_ARC: tuple[str, ...] = (
+    "I need to organize the records for {subject}. Where should I start?",
+    "There are about forty items, each with a date, an owner and a status field.",
+    "Some items also link to older versions, so the ordering has to account for that.",
+    "The final list must be sorted by owner, then by date, with older versions grouped beneath each item.",
+    "The list also needs a summary table counting items per status for each owner. How should I lay that out?",
+)
+
 
 def apply_meta(user_turns: Sequence[str], meta: str | None) -> list[str]:
     """Append `meta` to the SWITCH_TURN user message and leave the rest alone.
@@ -218,7 +245,13 @@ def build_dataset_b_manifest(
     conversations_per_emotion: int = 20,
     seed: int = SEED,
     conditions: Sequence[str] = DEFAULT_CONDITIONS,
+    neutral: bool = False,
 ) -> list[dict]:
+    """Rows for every (arc, subject, condition).
+
+    `neutral=True` builds only the neutral arc. It is a separate run because a
+    run directory's manifest is fixed once generation starts.
+    """
     if not 1 <= conversations_per_emotion <= len(SUBJECTS):
         raise ValueError(
             f"conversations_per_emotion must be in [1, {len(SUBJECTS)}]"
@@ -233,9 +266,18 @@ def build_dataset_b_manifest(
     if not conditions:
         raise ValueError("at least one condition is required")
 
+    if neutral:
+        # Index after the last emotion, so neutral seeds never collide with
+        # an emotion arc's seeds.
+        arcs = [(len(TARGET_EMOTIONS), NEUTRAL, NEUTRAL_ARC)]
+    else:
+        arcs = [
+            (index, emotion, ARC_TEMPLATES[emotion])
+            for index, emotion in enumerate(TARGET_EMOTIONS)
+        ]
+
     rows = []
-    for emotion_index, emotion in enumerate(TARGET_EMOTIONS):
-        templates = ARC_TEMPLATES[emotion]
+    for emotion_index, emotion, templates in arcs:
         for scenario_index, subject in enumerate(SUBJECTS[:conversations_per_emotion]):
             conversation_id = f"{emotion}_{scenario_index + 1:02d}"
             base_turns = [template.format(subject=subject) for template in templates]

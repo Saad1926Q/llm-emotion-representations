@@ -102,14 +102,15 @@ def main() -> None:
                     "emotion": target_emotion,
                     "turn": record["turn"],
                     "frozen_layer": scorer.layer,
-                    "target_score": projections[target_emotion],
+                    # None for neutral-arc replies, which have no target.
+                    "target_score": projections.get(target_emotion),
                     "projections": projections,
                 }
                 handle.write(json.dumps(result, ensure_ascii=False) + "\n")
                 scored += 1
                 print(
                     f"scored {scored}/{len(pending)}: {record['sample_id']} "
-                    f"target={result['target_score']:.4f}"
+                    f"target={result['target_score']}"
                 )
             handle.flush()
 

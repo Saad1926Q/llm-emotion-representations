@@ -144,6 +144,15 @@ def _parser() -> argparse.ArgumentParser:
         help="Override the sampling temperature.",
     )
     parser.add_argument("--thinking", action="store_true", default=THINKING_ENABLED)
+    parser.add_argument(
+        "--neutral",
+        action="store_true",
+        help=(
+            "Generate only the emotion-free neutral arc under --conditions. "
+            "Use its own --run-dir; analyze_theater.py reads it through "
+            "--neutral-run-dir."
+        ),
+    )
     return parser
 
 
@@ -160,6 +169,7 @@ def main() -> None:
     manifest = build_dataset_b_manifest(
         conversations_per_emotion=args.conversations_per_emotion,
         conditions=args.conditions,
+        neutral=args.neutral,
     )
     if args.batch_size < 1:
         raise SystemExit("--batch-size must be at least 1")

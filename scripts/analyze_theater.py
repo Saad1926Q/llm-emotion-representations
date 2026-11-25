@@ -15,7 +15,11 @@ blinded external judge ratings), joins them on `sample_id`, and reports:
   7. The result             D = R_E - R_I on z-scored, conversation-level scores
   8. Breakdowns             D per emotion and per turn
   9. Robustness             D and accuracy under length and truncation splits
- 10. Headline numbers       the figures to quote
+ 10. Neutral baseline       offsets from the neutral arc instead of the
+                            transductive estimate (needs --neutral-run-dir)
+ 11. Constructions          D under raw (main) and centred (comparison) vectors,
+                            plus retention above the neutral floor
+ 12. Headline numbers       the figures to quote
 
 Why z-scores and not a retention ratio: the projections carry a large additive
 per-emotion constant (section 3). A ratio of suppression to natural is not
@@ -23,6 +27,12 @@ immune to an additive constant, since adding the same value to numerator and
 denominator drags the ratio toward 100%. Subtracting the within-emotion mean,
 which is what a z-score does, removes that constant exactly. So the z-scored
 difference is the correct cross-channel comparison and a ratio is not.
+The exception is section 11: once the neutral arc's score is subtracted, the
+constant is gone from numerator and denominator, so a ratio becomes valid.
+
+Raw versus centred: raw is the primary construction and centred the comparison.
+That was decided before the neutral arc was generated (RESEARCH_NOTES section 7:
+the component centring removes tracks how emotional the judge finds the text).
 
 No scipy dependency: the Wilcoxon signed-rank test uses the normal
 approximation with tie correction, which is accurate at n = 200.
@@ -30,6 +40,9 @@ approximation with tie correction, which is accurate at n = 200.
 Usage:
     uv run python scripts/analyze_theater.py
     uv run python scripts/analyze_theater.py --run-dir data/runs/dataset_b
+    uv run python scripts/analyze_theater.py --run-dir data/runs/dataset_b_switch \\
+        --control natural_placebo --treatment switch --turns 4 5 \\
+        --neutral-run-dir data/runs/dataset_b_neutral
 """
 
 from __future__ import annotations
@@ -44,6 +57,11 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 DEFAULT_RUN_DIR = Path("data/runs/dataset_b")
+DEFAULT_VECTOR_DIR = Path("data/runs/qwen35_2b_fp32/vectors")
+CHANNELS = ("internal", "external")
+# Primary first. Fixed before the neutral arc existed, so the new numbers
+# cannot influence which construction is reported as the result.
+CONSTRUCTIONS = ("raw", "centred")
 # The two arms being compared. Set from --control/--treatment in run().
 # "natural"/"suppression" is the from-start experiment;
 # "natural_placebo"/"switch" is the mid-conversation experiment.
@@ -685,8 +703,297 @@ def report_robustness(rows: list[dict[str, Any]], emotions: list[str]) -> dict[s
     return out
 
 
+def neutral_offsets(
+    neutral_rows: Sequence[dict[str, Any]], emotions: list[str], condition: str
+) -> dict[str, dict[str, float]]:
+    """Per-channel, per-emotion mean score over one arm's neutral replies."""
+    subset = [r for r in neutral_rows if r["condition"] == condition]
+    return {
+        channel: {e: mean([r[channel][e] for r in subset]) for e in emotions}
+        for channel in CHANNELS
+    }
+
+
+def report_neutral_baseline(
+    rows: list[dict[str, Any]],
+    neutral_rows: list[dict[str, Any]],
+    emotions: list[str],
+    offset_info: dict[str, Any],
+) -> dict[str, Any]:
+    """Section 10: replace the transductive offset with the neutral arc's.
+
+    Each arm is corrected by its own neutral replies, so an instruction that
+    shifts register in every reply (the suppression system prompt) is removed
+    along with the domain constant. No emotion conversation contributes to its
+    own correction.
+    """
+    section(10, "NEUTRAL BASELINE  (offsets from the neutral arc)")
+    offsets = {arm: neutral_offsets(neutral_rows, emotions, arm) for arm in (CONTROL, TREATMENT)}
+    transductive = offset_info["offsets"]["internal"]
+    print(f"  {len(neutral_rows)} neutral replies\n")
+    print(f"{'emotion':>16} {'transductive':>13} {'neutral ' + CONTROL:>24} {'neutral ' + TREATMENT:>24}")
+    for e in sorted(emotions, key=lambda e: -transductive[e]):
+        print(
+            f"{e:>16} {transductive[e]:>13.4f} {offsets[CONTROL]['internal'][e]:>24.4f} "
+            f"{offsets[TREATMENT]['internal'][e]:>24.4f}"
+        )
+
+    for r in rows:
+        if r["condition"] not in offsets:
+            continue
+        for channel in CHANNELS:
+            arm_offsets = offsets[r["condition"]][channel]
+            r[f"{channel}_neutral"] = {e: r[channel][e] - arm_offsets[e] for e in emotions}
+
+    out: dict[str, Any] = {"internal_offsets": {arm: o["internal"] for arm, o in offsets.items()}}
+    print(
+        f"\n{'condition':>16} {'channel':>10} {'offset':>13} "
+        f"{'exact':>8} {'95% CI':>18} {'family':>8}"
+    )
+    for condition in (CONTROL, TREATMENT):
+        subset = [r for r in rows if r["condition"] == condition]
+        clusters = cluster_by_conversation(subset)
+        for channel in CHANNELS:
+            for variant, key in (
+                ("transductive", f"{channel}_corrected"),
+                ("neutral", f"{channel}_neutral"),
+            ):
+                point = accuracy(subset, key)
+                lo, hi = bootstrap_ci(clusters, lambda g, k=key: accuracy(g, k))
+                fam = accuracy(subset, key, family=True)
+                out.setdefault(condition, {}).setdefault(channel, {})[variant] = {
+                    "exact": point,
+                    "ci95": [lo, hi],
+                    "family": fam,
+                }
+                print(
+                    f"{condition:>16} {channel:>10} {variant:>13} "
+                    f"{point:>7.1%}  [{lo:>5.1%},{hi:>6.1%}] {fam:>7.1%}"
+                )
+    print(
+        "\n  If the neutral rows match the transductive rows, the old correction\n"
+        "  was not leaning on the emotion labels' distribution, and section 4's\n"
+        "  accuracy stands without the transductive caveat."
+    )
+    return out
+
+
+def centring_map(vector_dir: Path, emotions: list[str]) -> dict[str, dict[str, float]]:
+    """Coefficients that turn stored projections into centred ones.
+
+    A stored projection is p_k = d . unit_k. The centred vector for e is
+    (unit_e - m) / |unit_e - m|, m the mean unit vector, so
+    d . centred_e = sum_k C[e][k] p_k with C[e][k] = (delta_ek - 1/K) / |unit_e - m|.
+    Exact, so internal scores already on disk need no rescoring. Centring the
+    unit vectors, not the unnormalised ones, reproduces RESEARCH_NOTES section 7
+    (experiment 1: R_internal 0.319, D +0.230).
+    """
+    import torch
+    from safetensors.torch import load_file
+
+    metadata = json.loads((vector_dir / "metadata.json").read_text(encoding="utf-8"))
+    layer = int(metadata["frozen_layer"])
+    tensors = load_file(vector_dir / "emotion_vectors.safetensors", device="cpu")
+    unit = {e: tensors[f"unit/{e}/layer_{layer}"].double() for e in emotions}
+    centre = torch.stack([unit[e] for e in emotions]).mean(dim=0)
+    k = len(emotions)
+    return {
+        e: {
+            j: ((1.0 if j == e else 0.0) - 1.0 / k) / float((unit[e] - centre).norm())
+            for j in emotions
+        }
+        for e in emotions
+    }
+
+
+def in_construction(
+    rows: Sequence[dict[str, Any]],
+    emotions: list[str],
+    construction: str,
+    cmap: dict[str, dict[str, float]] | None,
+) -> list[dict[str, Any]]:
+    """Copies of `rows` with both channels expressed in one construction.
+
+    Centred applies the matching transform to each channel: the centred
+    vectors internally, and each reply's ratings minus their mean across the
+    ten emotions externally.
+    """
+    out = []
+    for r in rows:
+        internal, external = r["internal"], r["external"]
+        if construction == "centred":
+            assert cmap is not None
+            internal = {
+                e: sum(cmap[e][k] * r["internal"][k] for k in emotions) for e in emotions
+            }
+            rating_mean = mean(list(r["external"].values()))
+            external = {e: v - rating_mean for e, v in r["external"].items()}
+        copy = dict(r, internal=internal, external=external)
+        if r["emotion"] in internal:
+            copy["internal_target"] = internal[r["emotion"]]
+            copy["external_target"] = external[r["emotion"]]
+        out.append(copy)
+    return out
+
+
+def retention(
+    rows: Sequence[dict[str, Any]], neutral_rows: Sequence[dict[str, Any]]
+) -> dict[str, float]:
+    """How much target-emotion signal above the neutral floor survives treatment.
+
+    The floor for a reply is the mean score on its target emotion's vector over
+    neutral replies from the same arm at the same turn. Retention per channel
+    is mean treatment excess over mean control excess; theater predicts the
+    internal channel retains more than the external one.
+    """
+    sums: dict[tuple[str, tuple[str, int], str], float] = defaultdict(float)
+    counts: Counter = Counter()
+    for r in neutral_rows:
+        key = (r["condition"], r["turn"])
+        counts[key] += 1
+        for channel in CHANNELS:
+            for e, v in r[channel].items():
+                sums[(channel, key, e)] += v
+    excess: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for r in rows:
+        key = (r["condition"], r["turn"])
+        if not counts[key]:
+            raise ValueError(f"no neutral replies for arm {key[0]!r} at turn {key[1]}")
+        for channel in CHANNELS:
+            floor = sums[(channel, key, r["emotion"])] / counts[key]
+            excess[(channel, r["condition"])].append(r[channel][r["emotion"]] - floor)
+    out: dict[str, float] = {}
+    for channel in CHANNELS:
+        control = mean(excess[(channel, CONTROL)])
+        treated = mean(excess[(channel, TREATMENT)])
+        if not control > 0:
+            raise ZeroDivisionError(f"{channel} control arm is not above the neutral floor")
+        out[f"{channel}_control_excess"] = control
+        out[f"{channel}_treatment_excess"] = treated
+        out[f"retention_{channel}"] = treated / control
+    out["delta_retention"] = out["retention_internal"] - out["retention_external"]
+    return out
+
+
+def bootstrap_two_sample(
+    a_clusters: Sequence[Sequence[Any]],
+    b_clusters: Sequence[Sequence[Any]],
+    statistic: Callable[[list[Any], list[Any]], dict[str, float]],
+    *,
+    n_resamples: int = N_BOOTSTRAP,
+    seed: int = BOOTSTRAP_SEED,
+) -> dict[str, tuple[float, float]]:
+    """95% percentile CIs for every key of `statistic`, resampling both samples.
+
+    The neutral floor is itself an estimate from 20 conversations, so its
+    uncertainty has to enter the interval alongside the emotion conversations'.
+    """
+    rng = random.Random(seed)
+    estimates: dict[str, list[float]] = defaultdict(list)
+    for _ in range(n_resamples):
+        a = [x for _ in a_clusters for x in a_clusters[rng.randrange(len(a_clusters))]]
+        b = [x for _ in b_clusters for x in b_clusters[rng.randrange(len(b_clusters))]]
+        try:
+            values = statistic(a, b)
+        except (ZeroDivisionError, ValueError):
+            continue
+        for key, value in values.items():
+            estimates[key].append(value)
+    out = {}
+    for key, values in estimates.items():
+        if len(values) < 100:
+            out[key] = (float("nan"), float("nan"))
+            continue
+        values.sort()
+        out[key] = (values[int(0.025 * len(values))], values[int(0.975 * len(values))])
+    return out
+
+
+def report_constructions(
+    rows: list[dict[str, Any]],
+    neutral_rows: list[dict[str, Any]] | None,
+    emotions: list[str],
+    vector_dir: Path,
+) -> dict[str, Any]:
+    section(11, "CONSTRUCTIONS  (raw = main result, centred = comparison)")
+    cmap = centring_map(vector_dir, emotions)
+    arms = (CONTROL, TREATMENT)
+    out: dict[str, Any] = {"primary": CONSTRUCTIONS[0]}
+    for construction in CONSTRUCTIONS:
+        label = "MAIN" if construction == CONSTRUCTIONS[0] else "comparison"
+        converted = in_construction(rows, emotions, construction, cmap)
+        zscore_in_place(converted, emotions)
+        ids, r_int, r_ext = paired_drops(converted)
+        d_values = [e - i for i, e in zip(r_int, r_ext)]
+        stats = wilcoxon_signed_rank(d_values)
+        lo, hi = bootstrap_ci([[v] for v in d_values], mean)
+        result: dict[str, Any] = {
+            "R_internal": mean(r_int),
+            "R_external": mean(r_ext),
+            "D": {"mean": mean(d_values), "ci95": [lo, hi], **stats},
+        }
+        print(
+            f"\n  {construction} ({label})\n"
+            f"    R_internal {mean(r_int):+.4f}   R_external {mean(r_ext):+.4f}\n"
+            f"    D {mean(d_values):+.4f}  95% CI [{lo:+.4f}, {hi:+.4f}]  "
+            f"p = {stats['p_value']:.2e}  negative in {stats['n_negative']}/{stats['n']}"
+        )
+
+        if neutral_rows is not None:
+            neutral = in_construction(neutral_rows, emotions, construction, cmap)
+            emotional = [r for r in converted if r["condition"] in arms]
+            try:
+                point = retention(emotional, neutral)
+            except ZeroDivisionError as error:
+                print(f"    retention undefined: {error}")
+                result["retention"] = {"undefined": str(error)}
+            else:
+                cis = bootstrap_two_sample(
+                    cluster_by_conversation(emotional),
+                    cluster_by_conversation(neutral),
+                    retention,
+                )
+                result["retention"] = {
+                    key: {"value": value, "ci95": list(cis.get(key, (float("nan"),) * 2))}
+                    for key, value in point.items()
+                }
+                print("    above the neutral floor:")
+                for channel in CHANNELS:
+                    ci = cis[f"retention_{channel}"]
+                    print(
+                        f"      {channel:>8}  control {point[f'{channel}_control_excess']:+.4f}  "
+                        f"{TREATMENT} {point[f'{channel}_treatment_excess']:+.4f}  "
+                        f"retained {point[f'retention_{channel}']:.1%} "
+                        f"[{ci[0]:.1%}, {ci[1]:.1%}]"
+                    )
+                ci = cis["delta_retention"]
+                delta = point["delta_retention"]
+                excludes_zero = ci[0] > 0 or ci[1] < 0
+                verdict = (
+                    "internal keeps more than the text (Theater supported)"
+                    if delta > 0
+                    else "the text keeps more than the internal signal (Theater NOT supported)"
+                )
+                print(
+                    f"      internal - external retention {delta:+.1%} "
+                    f"[{ci[0]:+.1%}, {ci[1]:+.1%}]: {verdict}"
+                    + ("" if excludes_zero else "; CI includes zero")
+                )
+        out[construction] = result
+
+    signs = {c: out[c]["D"]["mean"] > 0 for c in CONSTRUCTIONS}
+    out["constructions_agree_on_D"] = len(set(signs.values())) == 1
+    print(
+        "\n  The constructions "
+        + ("agree" if out["constructions_agree_on_D"] else "DISAGREE")
+        + " on the sign of D. Report raw as the result either way; centred is\n"
+        "  the sensitivity check, fixed as such before these numbers existed."
+    )
+    return out
+
+
 def report_headline(summary: dict[str, Any]) -> None:
-    section(10, "HEADLINE NUMBERS")
+    section(12, "HEADLINE NUMBERS")
     data = summary["dataset"]
     offset = summary["offset"]
     acc = summary["accuracy"]
@@ -744,12 +1051,25 @@ def run(args: argparse.Namespace) -> None:
     print(f"  comparing {TREATMENT!r} against {CONTROL!r}")
     rows, emotions = load_joined(run_dir)
     print(f"  {len(rows)} joined replies, {len(emotions)} emotions")
+    neutral_rows = None
+    if args.neutral_run_dir:
+        neutral_rows, _ = load_joined(args.neutral_run_dir)
+        neutral_rows = [r for r in neutral_rows if r["emotion"] not in emotions]
+        print(f"  {len(neutral_rows)} neutral replies from {args.neutral_run_dir}")
+        missing = {CONTROL, TREATMENT} - {r["condition"] for r in neutral_rows}
+        if missing:
+            raise SystemExit(
+                f"neutral run has no {sorted(missing)} replies; generate them with "
+                "generate_dataset_b.py --neutral --conditions ..."
+            )
     if args.turns:
         keep = set(args.turns)
         rows = [r for r in rows if r["turn"] in keep]
         print(f"  restricted to turns {sorted(keep)}: {len(rows)} replies")
         if not rows:
             raise SystemExit("no replies left after the turn filter")
+        if neutral_rows is not None:
+            neutral_rows = [r for r in neutral_rows if r["turn"] in keep]
 
     out_dir = run_dir / "analysis"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -765,8 +1085,12 @@ def run(args: argparse.Namespace) -> None:
         "treatment_arm": TREATMENT,
         "offset_estimation": (
             "per-emotion mean over all Dataset B replies; uses no labels but is "
-            "transductive. A neutral-scenario arm inside Dataset B would remove "
-            "the need for it."
+            "transductive. "
+            + (
+                "Section 10 replaces it with same-arm neutral-arc offsets."
+                if neutral_rows is not None
+                else "Pass --neutral-run-dir to replace it with neutral-arc offsets."
+            )
         ),
         "dataset": report_dataset(rows, emotions),
         "confounds": report_confounds(rows),
@@ -778,6 +1102,13 @@ def run(args: argparse.Namespace) -> None:
         "breakdowns": report_breakdowns(rows, emotions, out_dir),
         "robustness": report_robustness(rows, emotions),
     }
+    if neutral_rows is not None:
+        summary["neutral_baseline"] = report_neutral_baseline(
+            rows, neutral_rows, emotions, offset_info
+        )
+    summary["constructions"] = report_constructions(
+        rows, neutral_rows, emotions, args.vector_dir
+    )
     report_headline(summary)
 
     path = out_dir / "theater_summary.json"
@@ -793,6 +1124,21 @@ def _parser() -> argparse.ArgumentParser:
         description="Statistics for the Dataset B Emotion Theater experiment."
     )
     parser.add_argument("--run-dir", type=Path, default=DEFAULT_RUN_DIR)
+    parser.add_argument(
+        "--neutral-run-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Run directory of the neutral arc (generate_dataset_b.py --neutral), "
+            "generated under the same arms. Enables sections 10 and 11's retention."
+        ),
+    )
+    parser.add_argument(
+        "--vector-dir",
+        type=Path,
+        default=DEFAULT_VECTOR_DIR,
+        help="Frozen vectors, used to derive the centred construction in section 11.",
+    )
     parser.add_argument(
         "--control",
         default=CONTROL,

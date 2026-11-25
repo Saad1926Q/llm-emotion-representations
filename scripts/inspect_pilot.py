@@ -240,6 +240,9 @@ def report_internal(run_dir: Path) -> None:
     emotions = list(scores[0]["projections"].keys())
     centered: dict[tuple[str, int], list[float]] = defaultdict(list)
     for record in scores:
+        if record["emotion"] not in emotions:
+            # Neutral-arc replies have no target emotion to score.
+            continue
         projections = {e: float(record["projections"][e]) for e in emotions}
         value = projections[record["emotion"]] - sum(projections.values()) / len(emotions)
         centered[(record["condition"], int(record["turn"]))].append(value)
